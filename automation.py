@@ -179,37 +179,51 @@ def _cdp_connect() -> bool:
 
 
 def _cdp_send(method: str, params: dict | None = None) -> dict:
-    global _cdp_msg_id, _cdp_ws
-    if _cdp_ws is None:
-        if not _cdp_connect():
-            raise RuntimeError("CDP not connected")
-    _cdp_msg_id += 1
-    msg_id = _cdp_msg_id
-    payload = {"id": msg_id, "method": method}
-    if params:
-        payload["params"] = params
-    log_event("cdp_request", id=msg_id, method=method, params=params or {})
-    try:
-        _cdp_ws.send(json.dumps(payload))
-        while True:
-            raw = _cdp_ws.recv()
-            data = json.loads(raw)
-            if data.get("id") == msg_id:
-                if "error" in data:
-                    log_event("cdp_response_error", id=msg_id, method=method, error=data.get("error"))
-                else:
-                    log_event("cdp_response", id=msg_id, method=method)
-                return data
-    except Exception as e:
-        log_event("cdp_ws_error", id=msg_id, method=method, error=repr(e))
-        if _cdp_reconnect():
-            return _cdp_send(method, params)
-        raise
+    global _cdp_msg_id
+    if _cdp_ws is None and not _cdp_connect():
+        raise RuntimeError("CDP not connected")
+
+    # Retry once with a fresh message ID, even if every reconnect succeeds.
+    for attempt in (1, 2):
+        _cdp_msg_id += 1
+        msg_id = _cdp_msg_id
+        payload = {"id": msg_id, "method": method}
+        if params:
+            payload["params"] = params
+        log_event("cdp_request", id=msg_id, method=method, params=params or {})
+        message = json.dumps(payload)
+        try:
+            _cdp_ws.send(message)
+            while True:
+                raw = _cdp_ws.recv()
+                data = json.loads(raw)
+                if data.get("id") == msg_id:
+                    if "error" in data:
+                        log_event("cdp_response_error", id=msg_id, method=method, error=data.get("error"))
+                    else:
+                        log_event("cdp_response", id=msg_id, method=method)
+                    return data
+        except Exception as e:
+            log_event("cdp_ws_error", id=msg_id, method=method, error=repr(e))
+            if attempt == 2:
+                _cdp_disconnect()
+                raise RuntimeError(f"CDP {method} failed after 2 attempts") from e
+            if not _cdp_reconnect():
+                raise RuntimeError(f"CDP {method} failed: could not reconnect") from e
+
+
+def _cdp_disconnect() -> None:
+    global _cdp_ws
+    ws, _cdp_ws = _cdp_ws, None
+    if ws is not None:
+        try:
+            ws.close()
+        except Exception as e:
+            log_event("cdp_close_error", error=repr(e))
 
 
 def _cdp_reconnect() -> bool:
-    global _cdp_ws
-    _cdp_ws = None
+    _cdp_disconnect()
     time.sleep(1)
     return _cdp_connect()
 
